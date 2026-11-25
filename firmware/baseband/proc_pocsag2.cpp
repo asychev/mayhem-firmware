@@ -120,10 +120,13 @@ uint32_t BitQueue::data() const {
 /* BitExtractor ******************************************/
 
 void BitExtractor::extract_bits(const buffer_f32_t& audio) {
-    // Assumes input has been normalized +/- 1.0f.
+    // Input is the raw FM demodulator output (any amplitude).
     // Positive == 0, Negative == 1.
     for (size_t i = 0; i < audio.count; ++i) {
-        auto sample = audio.p[i];
+        // Remove the DC offset caused by a frequency error.
+        if (!dc_hold_)
+            dc_ += dc_alpha * (audio.p[i] - dc_);
+        auto sample = audio.p[i] - dc_;
 
         if (current_rate_) {
             if (current_rate_->handle_sample(sample)) {
@@ -133,11 +136,22 @@ void BitExtractor::extract_bits(const buffer_f32_t& audio) {
         } else {
             // Feed sample to all known rates for clock detection.
             for (auto& rate : known_rates_) {
-                if (rate.handle_sample(sample) &&
-                    diff_bit_count(rate.bits.data(), clock_magic_number) <= 3) {
-                    // Clock detected, continue with this rate.
-                    rate.is_stable = true;
+                if (!rate.handle_sample(sample) || rate.bits.size() < 32)
+                    continue;
+
+                // Lock on the preamble, or on a sync word so a message that
+                // is already in progress (or a missed preamble) still decodes.
+                auto data = rate.bits.data();
+                if (diff_bit_count(data, clock_magic_number) <= 3 ||
+                    diff_bit_count(data, sync_codeword) <= 2 ||
+                    diff_bit_count(data, ~sync_codeword) <= 2) {
                     current_rate_ = &rate;
+
+                    // Hand over the bit history so the sync word isn't lost.
+                    bits_.reset();
+                    for (int b = 31; b >= 0; --b)
+                        bits_.push((data >> b) & 1);
+                    break;
                 }
             }
         }
@@ -148,10 +162,12 @@ void BitExtractor::configure(uint32_t sample_rate) {
     sample_rate_ = sample_rate;
 
     // Build the baud rate info table based on the sample rate.
-    // Sampling at 2x the baud rate to synchronize to bit transitions
-    // without needing to know exact transition boundaries.
-    for (auto& rate : known_rates_)
-        rate.sample_interval = sample_rate / (2.0 * rate.baud_rate);
+    for (auto& rate : known_rates_) {
+        rate.sample_interval = static_cast<float>(sample_rate) / rate.baud_rate;
+        auto len = static_cast<size_t>(rate.sample_interval + 0.5f);
+        rate.mf_len = static_cast<uint8_t>(std::min(std::max<size_t>(len, 1), max_samples_per_bit));
+        rate.reset();
+    }
 
     if (baud_config_ >= 0 && baud_config_ < static_cast<int8_t>(known_rates_.size())) {
         current_rate_ = &known_rates_[baud_config_];
@@ -180,49 +196,58 @@ uint16_t BitExtractor::baud_rate() const {
 }
 
 bool BitExtractor::RateInfo::handle_sample(float sample) {
-    samples_until_next -= 1;
+    // Matched filter for NRZ: running sum over one bit period.
+    mf_sum += sample - mf_buf[mf_ptr];
+    mf_buf[mf_ptr] = sample;
+    if (++mf_ptr >= mf_len) mf_ptr = 0;
 
-    // Time to process a sample?
-    if (samples_until_next > 0)
-        return false;
+    timing -= 1.0f;
 
-    bool value = signbit(sample);  // NB: negative == '1'
-    bool bit_pushed = false;
-
-    switch (state) {
-        case State::WaitForSample:
-            // Just need to wait for the first sample of the bit.
-            state = State::ReadyToSend;
-            break;
-
-        case State::ReadyToSend:
-            if (!is_stable && prev_value != value) {
-                // Still looking for the clock signal but found a transition.
-                // Nudge the next sample a bit to try avoiding pulse edges.
-                samples_until_next += (sample_interval / 8.0);
-            } else {
-                // Either the clock has been found or both samples were
-                // (probably) in the same pulse. Send the bit.
-                // TODO: Wider/more samples for noise reduction?
-                state = State::WaitForSample;
-                bit_pushed = true;
-                bits.push(value);
-            }
-            break;
+    // Take the mid-point sample (between two bit instants) for the timing error.
+    if (!got_mid && timing <= sample_interval / 2.0f) {
+        y_mid = mf_sum;
+        got_mid = true;
     }
 
-    // How long until the next sample?
-    samples_until_next += sample_interval;
-    prev_value = value;
+    // Time to make a bit decision?
+    if (timing > 0.0f)
+        return false;
 
-    return bit_pushed;
+    float y = mf_sum;
+
+    // Gardner timing error. Zero when on time; needs no bit decision.
+    // If sampling late, the mid sample is past the zero crossing and
+    // has the sign of the new bit, so (y - y_prev) * y_mid > 0.
+    float err = (y - y_prev) * y_mid;
+
+    // Normalize out the signal level so the loop gain is level-independent.
+    power = 0.99f * power + 0.01f * (y * y);
+    float err_norm = (power > 1e-12f) ? (err / power) : 0.0f;
+    err_norm = std::max(-1.0f, std::min(1.0f, err_norm));
+
+    // Free-running clock, nudged by the timing error.
+    // Noise can't add or skip a whole bit this way.
+    timing += sample_interval * (1.0f - timing_gain * err_norm);
+
+    // Keep the correction sane when driven by noise.
+    timing = std::max(sample_interval * 0.5f, std::min(sample_interval * 1.5f, timing));
+
+    y_prev = y;
+    got_mid = false;
+
+    bits.push(signbit(y));  // NB: negative == '1'
+    return true;
 }
 
 void BitExtractor::RateInfo::reset() {
-    state = State::WaitForSample;
-    samples_until_next = 0.0;
-    prev_value = false;
-    is_stable = false;
+    mf_buf.fill(0.0f);
+    mf_ptr = 0;
+    mf_sum = 0.0f;
+    timing = sample_interval;
+    y_prev = 0.0f;
+    y_mid = 0.0f;
+    got_mid = false;
+    power = 0.0f;
     bits.reset();
 }
 
@@ -266,6 +291,7 @@ void CodewordExtractor::reset() {
     has_sync_ = false;
     inverted_ = false;
     word_count_ = 0;
+    bits_without_sync_ = 0;
 }
 
 void CodewordExtractor::clear_data_bits() {
@@ -277,11 +303,14 @@ void CodewordExtractor::take_one_bit() {
     data_ = (data_ << 1) | bits_.pop();
     if (bit_count_ < data_bit_count)
         ++bit_count_;
+    if (!has_sync_ && bits_without_sync_ < UINT16_MAX)
+        ++bits_without_sync_;
 }
 
 void CodewordExtractor::handle_sync(bool inverted) {
     clear_data_bits();
     has_sync_ = true;
+    bits_without_sync_ = 0;
     inverted_ = inverted;
     word_count_ = 0;
 }
@@ -339,14 +368,24 @@ void POCSAGProcessor::execute(const buffer_c8_t& buffer) {
         return;
     }
 
-    // Filter out high-frequency noise then normalize.
+    // Decode the messages from the raw demodulator output.
+    // The matched filter does the noise filtering; the hard
+    // normalizer below would throw away the soft information.
+    bit_extractor.set_dc_hold(word_extractor.has_sync());
+    bit_extractor.extract_bits(audio);
+    word_extractor.process_bits();
+
+    // Locked to a rate (or noise) but no sync word for too long?
+    // Start over so the rate can be detected again.
+    if (word_extractor.bits_without_sync() > max_bits_without_sync) {
+        flush();
+        reset();
+    }
+
+    // Filter out high-frequency noise then normalize, for the speaker only.
     lpf.execute_in_place(audio);
     normalizer.execute_in_place(audio);
     audio_output.write(audio);
-
-    // Decode the messages from the audio.
-    bit_extractor.extract_bits(audio);
-    word_extractor.process_bits();
 
     // Update the status.
     samples_processed += buffer.count;

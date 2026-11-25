@@ -75,7 +75,10 @@ class BitQueue {
     static constexpr uint8_t max_size_ = sizeof(data_) * 8;
 };
 
-/* Extracts bits and bitrate from audio stream. */
+/* Extracts bits and bitrate from the FM demodulator output.
+ * Each rate uses a matched filter (integrate over one bit) and a
+ * Gardner timing loop, so the bit clock follows the transmitter
+ * for the whole message instead of being fixed at lock time. */
 class BitExtractor {
    public:
     BitExtractor(BitQueue& bits)
@@ -87,23 +90,44 @@ class BitExtractor {
     void set_baud_config(int8_t baud_config);
     uint16_t baud_rate() const;
 
+    /* When true, the DC (frequency offset) estimate is frozen.
+     * Set while a batch is being received; the estimate is taken
+     * from the preamble and sync words, which have no DC. */
+    void set_dc_hold(bool hold) { dc_hold_ = hold; }
+
    private:
     /* Clock signal detection magic number. */
     static constexpr uint32_t clock_magic_number = 0xAAAAAAAA;
 
-    struct RateInfo {
-        enum class State : uint8_t {
-            WaitForSample,
-            ReadyToSend
-        };
+    /* Batch sync word, also used to lock a rate. */
+    static constexpr uint32_t sync_codeword = 0x7cd215d8;
 
+    /* Longest bit is 512 baud @ 24kHz = 46.875 samples. */
+    static constexpr size_t max_samples_per_bit = 48;
+
+    /* Timing loop gain, as a fraction of one bit per bit. */
+    static constexpr float timing_gain = 0.02f;
+
+    /* DC tracker: exponential average, ~1024 samples (~43ms @ 24kHz). */
+    static constexpr float dc_alpha = 1.0f / 1024.0f;
+
+    struct RateInfo {
         const int16_t baud_rate = 0;
         float sample_interval = 0.0;
 
-        State state = State::WaitForSample;
-        float samples_until_next = 0.0;
-        bool prev_value = false;
-        bool is_stable = false;
+        /* Matched filter (running sum over one bit). */
+        std::array<float, max_samples_per_bit> mf_buf{};
+        uint8_t mf_len = 1;
+        uint8_t mf_ptr = 0;
+        float mf_sum = 0.0f;
+
+        /* Gardner timing recovery. */
+        float timing = 0.0f;
+        float y_prev = 0.0f;
+        float y_mid = 0.0f;
+        bool got_mid = false;
+        float power = 0.0f;
+
         BitQueue bits{};
 
         /* Updates a rate info with the given sample.
@@ -121,6 +145,9 @@ class BitExtractor {
     int8_t baud_config_ = -1;
     uint32_t sample_rate_ = 0;
     RateInfo* current_rate_ = nullptr;
+
+    float dc_ = 0.0f;
+    bool dc_hold_ = false;
 };
 
 /* Extracts codeword batches from the BitQueue. */
@@ -155,6 +182,9 @@ class CodewordExtractor {
 
     /* Returns true if the signal was received with inverted polarity. */
     bool inverted() const { return inverted_; }
+
+    /* Bits received since the last sync word (0 while in a batch). */
+    uint16_t bits_without_sync() const { return bits_without_sync_; }
 
    private:
     /* Sync frame codeword. */
@@ -196,6 +226,7 @@ class CodewordExtractor {
     uint32_t data_ = 0;
     uint8_t bit_count_ = 0;
     uint8_t word_count_ = 0;
+    uint16_t bits_without_sync_ = 0;
     batch_t batch_{};
 };
 
@@ -210,6 +241,9 @@ class POCSAGProcessor : public BasebandProcessor {
     static constexpr uint8_t stat_update_interval = 10;
     static constexpr uint32_t stat_update_threshold =
         baseband_fs / stat_update_interval;
+
+    /* Two batches (2 x 544 bits) with no sync word: drop the rate lock. */
+    static constexpr uint16_t max_bits_without_sync = 2 * 544;
 
     void configure(int8_t baud_config = -1);
     void flush();

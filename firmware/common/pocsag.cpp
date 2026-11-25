@@ -543,10 +543,19 @@ bool pocsag_decode_batch(const POCSAGPacket& batch, POCSAGState& state) {
 
     while (state.codeword_index < codeword_max) {
         auto codeword = batch[state.codeword_index];
-        bool is_address = (codeword & 0x80000000U) == 0;
 
         // Single ECC call: fix errors and get error count.
         auto error_count = state.ecc->error_correct(codeword);
+
+        // Read the address/message flag only after BCH correction.
+        // An uncorrectable codeword is an erasure: its flag bit can't be trusted,
+        // so it must not start a phantom address or end a message early.
+        // It is still decoded as message data ('?') to keep 7-bit alignment.
+        bool is_address = (error_count < 3) && ((codeword & 0x80000000U) == 0);
+
+        // BCH correction doesn't touch the parity bit (bit 0), so ignore it here.
+        if (error_count < 3 && (codeword & 0xFFFFFFFEU) == (POCSAG_IDLEWORD & 0xFFFFFFFEU))
+            codeword = POCSAG_IDLEWORD;
 
         switch (state.mode) {
             case STATE_CLEAR:
