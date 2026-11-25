@@ -223,6 +223,13 @@ class CodewordExtractor {
     /* When true, bit vales are flipped in the codewords. */
     bool inverted_ = false;
 
+    /* When true, a batch just ended and the next 32 bits should be a sync word. */
+    bool expect_sync_ = false;
+
+    /* Bit errors allowed for a sync word at its expected position.
+     * Chance that random bits pass: ~1e-5 per batch. */
+    static constexpr uint8_t expected_sync_max_errors = 4;
+
     uint32_t data_ = 0;
     uint8_t bit_count_ = 0;
     uint8_t word_count_ = 0;

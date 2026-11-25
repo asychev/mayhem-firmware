@@ -264,6 +264,18 @@ void CodewordExtractor::process_bits() {
 
         // Wait for the sync frame.
         if (!has_sync_) {
+            if (expect_sync_) {
+                // The previous batch just ended, so these 32 bits are exactly
+                // where the next sync word must be, with the same polarity.
+                // A known position allows more bit errors than a blind search.
+                expect_sync_ = false;
+                auto expected = inverted_ ? ~sync_codeword : sync_codeword;
+                if (diff_bit_count(data_, expected) <= expected_sync_max_errors) {
+                    handle_sync(inverted_);
+                    continue;
+                }
+            }
+
             if (diff_bit_count(data_, sync_codeword) <= 2)
                 handle_sync(/*inverted=*/false);
             else if (diff_bit_count(data_, ~sync_codeword) <= 2)
@@ -273,8 +285,10 @@ void CodewordExtractor::process_bits() {
 
         save_current_codeword();
 
-        if (word_count_ == pocsag::batch_size)
+        if (word_count_ == pocsag::batch_size) {
             handle_batch_complete();
+            expect_sync_ = true;
+        }
     }
 }
 
@@ -292,6 +306,7 @@ void CodewordExtractor::reset() {
     inverted_ = false;
     word_count_ = 0;
     bits_without_sync_ = 0;
+    expect_sync_ = false;
 }
 
 void CodewordExtractor::clear_data_bits() {

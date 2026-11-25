@@ -347,6 +347,21 @@ int EccContainer::error_correct(uint32_t& val) {
 
     if (errl == 4) errl = 3;
 
+    // Use the 32nd bit (even parity over the whole codeword) as a check.
+    // BCH(31,21) + parity has distance 6: fix 2 errors, detect 3.
+    // After a good correction, the full 32 bits must have even parity.
+    // The table doesn't flip bad ECC bits, so first write back the ECC bits
+    // recomputed from the corrected data ('ecc' has the same bit order as 'acc').
+    if (errl < 3)
+        val = (val & ~0x7FEU) | (static_cast<uint32_t>(ecc & 0x3FF) << 1);
+
+    if (errl < 3 && (__builtin_popcount(val) & 1)) {
+        if (errl == 2)
+            errl = 3;  // 2 bits fixed but parity still wrong: 3+ errors, likely miscorrected.
+        else
+            ++errl;  // The parity bit itself was wrong; data bits are fine.
+    }
+
     return errl;
 }
 
