@@ -618,13 +618,20 @@ void POCSAGAppView::on_freqchg(int64_t freq) {
 }
 
 void HistoryConsole::write(const std::string& message) {
+    // Each Console::write() starts in the default color. Keep that when
+    // all the text is drawn again in one write: reset the color here.
+    history_ += STR_COLOR_FOREGROUND;
     history_ += message;
 
-    // Too long: drop the oldest lines (cut at a line start, so no
-    // line or color escape is cut in half).
+    // Too long: drop the oldest lines. Cut at a real line start: a
+    // '\n' byte can also be the second byte of a color escape
+    // (STR_COLOR_GREEN is "\x1B\x0A").
     if (history_.size() > history_max) {
-        auto cut = history_.find('\n', history_.size() - history_max);
-        history_.erase(0, (cut == std::string::npos) ? history_.size() - history_max : cut);
+        size_t cut = history_.size() - history_max;
+        while (cut < history_.size() &&
+               !(history_[cut] == '\n' && history_[cut - 1] != '\x1B'))
+            ++cut;
+        history_.erase(0, cut);
     }
 
     Console::write(message);
