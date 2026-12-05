@@ -30,6 +30,8 @@
 #include "file_path.hpp"
 #include "usb_serial_asyncmsg.hpp"
 
+#include <algorithm>
+
 using namespace portapack;
 using namespace pocsag;
 namespace pmem = portapack::persistent_memory;
@@ -64,6 +66,8 @@ POCSAGSettingsView::POCSAGSettingsView(
          &check_hide_bad,
          &check_hide_addr_only,
          &check_numeric_detect,
+         &check_time_seconds,
+         &opt_dup_seconds,
          &opt_filter_mode,
          &field_filter_address,
          &button_save});
@@ -75,6 +79,8 @@ POCSAGSettingsView::POCSAGSettingsView(
     check_hide_bad.set_value(settings_.hide_bad_data);
     check_hide_addr_only.set_value(settings_.hide_addr_only);
     check_numeric_detect.set_value(settings_.enable_numeric_detect);
+    check_time_seconds.set_value(settings_.time_seconds);
+    opt_dup_seconds.set_by_value(settings_.dup_seconds);
     opt_filter_mode.set_by_value(settings_.filter_mode);
     field_filter_address.set_value(settings_.filter_address);
 
@@ -85,6 +91,8 @@ POCSAGSettingsView::POCSAGSettingsView(
         settings_.hide_bad_data = check_hide_bad.value();
         settings_.hide_addr_only = check_hide_addr_only.value();
         settings_.enable_numeric_detect = check_numeric_detect.value();
+        settings_.time_seconds = check_time_seconds.value();
+        settings_.dup_seconds = opt_dup_seconds.selected_index_value();
         settings_.filter_mode = opt_filter_mode.selected_index_value();
         settings_.filter_address = field_filter_address.to_integer();
         settings_.baud_rate = opt_baud_rate.selected_index_value();
@@ -112,7 +120,20 @@ POCSAGAppView::POCSAGAppView(NavigationView& nav)
          &widget_frames,
          &button_filter_last,
          &button_config,
+         &text_counters,
+         &button_clear,
          &console});
+
+    text_counters.set_style(Theme::getInstance()->bg_darkest_small);
+    update_counters();
+
+    button_clear.on_select = [this](Button&) {
+        console.clear(true);
+        msg_count_ = tone_count_ = dup_count_ = bad_count_ = 0;
+        packet_count = 0;
+        text_packet_count.set("0");
+        update_counters();
+    };
 
     // No app settings, use fallbacks from pmem.
     if (!app_settings_.loaded()) {
@@ -206,15 +227,103 @@ bool POCSAGAppView::ignore_address(uint32_t address) const {
     }
 }
 
+void POCSAGAppView::update_counters() {
+    text_counters.set(
+        "Msg:" + to_string_dec_uint(msg_count_) +
+        " Tone:" + to_string_dec_uint(tone_count_) +
+        " Dup:" + to_string_dec_uint(dup_count_) +
+        " Bad:" + to_string_dec_uint(bad_count_));
+}
+
+POCSAGAppView::RecentPage* POCSAGAppView::find_recent(
+    uint32_t address,
+    uint32_t function,
+    const std::string& text,
+    bool exact,
+    systime_t at) {
+    if (settings_.dup_seconds == 0)
+        return nullptr;
+
+    const systime_t window = (systime_t)settings_.dup_seconds * CH_FREQUENCY;
+    const auto key = text.substr(0, recent_text_max);
+
+    for (auto& r : recent_) {
+        if (!r.used || r.address != address || r.function != function)
+            continue;
+        if ((systime_t)(at - r.time) > window)
+            continue;
+        if (exact ? (r.text == key) : (r.text.compare(0, key.size(), key) == 0))
+            return &r;
+    }
+    return nullptr;
+}
+
+void POCSAGAppView::remember(uint32_t address, uint32_t function, const std::string& text) {
+    auto& r = recent_[recent_next_];
+    recent_next_ = (recent_next_ + 1) % recent_size;
+    r.used = true;
+    r.address = address;
+    r.function = function;
+    r.time = chTimeNow();
+    r.text = text.substr(0, recent_text_max);
+}
+
+void POCSAGAppView::show(const std::string& text) {
+    if (holding_)
+        held_ += text;
+    else
+        console.write(text);
+}
+
+void POCSAGAppView::finish_message() {
+    if (!in_message_)
+        return;
+
+    if (holding_) {
+        auto r = find_recent(cur_address_, cur_function_, cur_text_, true, message_start_);
+        if (r) {
+            // Same text again: drop it. Restart the window from now.
+            r->time = chTimeNow();
+            if (msg_count_ > 0) --msg_count_;
+            ++dup_count_;
+        } else {
+            // Only the start was the same: show it after all.
+            console.write(held_);
+            remember(cur_address_, cur_function_, cur_text_);
+        }
+    } else {
+        remember(cur_address_, cur_function_, cur_text_);
+    }
+
+    in_message_ = false;
+    holding_ = false;
+    held_.clear();
+    cur_text_.clear();
+    update_counters();
+}
+
 void POCSAGAppView::handle_decoded(Timestamp timestamp, const std::string& prefix) {
     bool bad_data = pocsag_state.errors >= 3;
+    bool starts_page = pocsag_state.out_type == ADDRESS ||
+                       (pocsag_state.out_type == MESSAGE && pocsag_state.new_message);
+
+    // A new page ends the message before it.
+    if (starts_page)
+        finish_message();
 
     // Too many errors for reliable decode.
     if (bad_data && hide_bad_data()) {
         console.write("\n" STR_COLOR_MAGENTA + prefix + " Too many decode errors.");
         last_address = 0;
+        if (starts_page) {
+            ++bad_count_;
+            update_counters();
+        }
         return;
     }
+
+    if (bad_data && starts_page)
+        ++bad_count_;
 
     // Ignore address? TODO: could filter earlier.
     if (ignore_address(pocsag_state.address)) {
@@ -242,10 +351,41 @@ void POCSAGAppView::handle_decoded(Timestamp timestamp, const std::string& prefi
     if (!type_str.empty())
         console_info += " " + type_str;
 
+    // Signal quality: bit errors fixed in this batch (e0 = clean),
+    // right-aligned on the header line.
+    const auto errors = pocsag_state.errors;
+    const std::string mark = "e" + to_string_dec_uint(std::min<uint32_t>(errors, 9));
+
+    size_t visible = 0;  // header chars on screen: skip "\n" and color escapes
+    for (size_t i = 0; i < console_info.size(); ++i) {
+        if (console_info[i] == '\x1B')
+            ++i;
+        else if (console_info[i] != '\n')
+            ++visible;
+    }
+    const size_t char_w = std::max<size_t>(console.style().font.char_width(), 1);
+    const size_t columns = console.screen_rect().width() / char_w;
+    const size_t used = visible + mark.size();
+    console_info += std::string((columns > used) ? (columns - used) : 1, ' ');
+    console_info += (errors == 0) ? STR_COLOR_GREEN : (errors < 3) ? STR_COLOR_YELLOW : STR_COLOR_RED;
+    console_info += mark;
+
     if (pocsag_state.out_type == ADDRESS) {
         last_address = pocsag_state.address;
+        ++tone_count_;
 
-        if (!hide_addr_only()) {
+        // Same tone page again within the window?
+        bool dup = false;
+        if (auto r = find_recent(pocsag_state.address, pocsag_state.function, "", true, chTimeNow())) {
+            r->time = chTimeNow();
+            ++dup_count_;
+            dup = true;
+        } else {
+            remember(pocsag_state.address, pocsag_state.function, "");
+        }
+        update_counters();
+
+        if (!hide_addr_only() && !dup) {
             console.write(console_info);
 
             if (logging()) {
@@ -266,19 +406,31 @@ void POCSAGAppView::handle_decoded(Timestamp timestamp, const std::string& prefi
         if (pocsag_state.new_message) {
             last_address = pocsag_state.address;
             serial_numeric_sent = 0;
-            console.writeln(console_info);
+
+            // Track the message for the duplicate filter. If its start
+            // matches a recent page, hold its text back until we know.
+            ++msg_count_;
+            in_message_ = true;
+            message_time_ = message_start_ = chTimeNow();
+            cur_address_ = pocsag_state.address;
+            cur_function_ = pocsag_state.function;
+            cur_text_ = pocsag_state.output;
+            held_.clear();
+            holding_ = find_recent(cur_address_, cur_function_, cur_text_, false, message_start_) != nullptr;
+            update_counters();
+
+            show(console_info + "\n");
 
             // If heuristic chose numeric, show numeric line first (green).
             if (numeric_detect &&
                 pocsag_state.detected == pocsag::DET_NUMERIC &&
                 pocsag_state.numeric_len > 0) {
                 std::string num_str(pocsag_state.numeric_buf, pocsag_state.numeric_len);
-                console.write(STR_COLOR_GREEN + num_str);
-                console.writeln("");
+                show(STR_COLOR_GREEN + num_str + "\n");
             }
 
             // Alpha decode (already has per-char color escapes from decoder).
-            console.write(pocsag_state.output);
+            show(pocsag_state.output);
 
             /* Serial: header + first chunk.
              * hex field contains rendered alpha as hex bytes (color escapes
@@ -319,13 +471,24 @@ void POCSAGAppView::handle_decoded(Timestamp timestamp, const std::string& prefi
             // Message continues from previous batch.
             bool is_numeric = numeric_detect && pocsag_state.detected == pocsag::DET_NUMERIC;
 
+            // Still the same as a recent page? If not, show what was held.
+            if (in_message_) {
+                message_time_ = chTimeNow();
+                cur_text_ += pocsag_state.output;
+                if (holding_ && !find_recent(cur_address_, cur_function_, cur_text_, false, message_start_)) {
+                    holding_ = false;
+                    console.write(held_);
+                    held_.clear();
+                }
+            }
+
             // GUI: show numeric continuation if applicable.
             if (is_numeric && pocsag_state.numeric_len > serial_numeric_sent) {
                 std::string num_str(pocsag_state.numeric_buf + serial_numeric_sent,
                                     pocsag_state.numeric_len - serial_numeric_sent);
-                console.write(STR_COLOR_GREEN + num_str);
+                show(STR_COLOR_GREEN + num_str);
             }
-            console.write(pocsag_state.output);
+            show(pocsag_state.output);
 
             /* Serial: continuation chunk with full header.
              * Type label carries over from first batch (numeric+ or alpha+). */
@@ -362,6 +525,10 @@ void POCSAGAppView::handle_decoded(Timestamp timestamp, const std::string& prefi
             log_entry += " " + pocsag_state.output;
             logger.log_decoded(timestamp, log_entry);
         }
+
+        // The decoder went back to CLEAR: this message is complete.
+        if (pocsag_state.mode == STATE_CLEAR)
+            finish_message();
     }
 }
 
@@ -386,7 +553,7 @@ void POCSAGAppView::on_packet(const POCSAGPacketMessage* message) {
     const uint32_t roundVal = 50;
     const uint32_t bitrate_rounded = roundVal * ((message->packet.bitrate() + (roundVal / 2)) / roundVal);
     auto bitrate = to_string_dec_uint(bitrate_rounded);
-    auto timestamp = to_string_datetime(message->packet.timestamp(), HM);
+    auto timestamp = to_string_datetime(message->packet.timestamp(), settings_.time_seconds ? HMS : HM);
     auto prefix = timestamp + " " + bitrate;
 
     // Display packet count to be able to tell whether baseband sent a packet for a tone.
@@ -432,6 +599,11 @@ void POCSAGAppView::on_stats(const POCSAGStatsMessage* stats) {
     widget_bits.set_bits(stats->current_bits);
     widget_frames.set_frames(stats->current_frames);
     widget_frames.set_sync(stats->has_sync);
+
+    // A held message with no new part for 5 s (transmission stopped): decide now.
+    if (in_message_ && holding_ &&
+        (systime_t)(chTimeNow() - message_time_) > 5 * CH_FREQUENCY)
+        finish_message();
 }
 
 void POCSAGAppView::on_freqchg(int64_t freq) {

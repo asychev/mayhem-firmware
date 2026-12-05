@@ -34,7 +34,9 @@
 #include "pocsag_packet.hpp"
 #include "radio_state.hpp"
 
+#include <array>
 #include <functional>
+#include <string>
 
 class POCSAGLogger {
    public:
@@ -129,6 +131,8 @@ struct POCSAGSettings {
     uint8_t filter_mode = false;
     int32_t baud_rate = -1;
     uint32_t filter_address = 0;
+    bool time_seconds = true; /* HH:MM:SS instead of HH:MM */
+    uint8_t dup_seconds = 0;  /* duplicate filter window in seconds, 0 = off */
 };
 
 class POCSAGSettingsView : public View {
@@ -149,41 +153,60 @@ class POCSAGSettingsView : public View {
          {"1200", 1},
          {"2400", 2}}};
 
+    /* Duplicate filter: hide the same address + text seen within N seconds
+     * (pagers often send a page 2-3 times in a row). */
+    OptionsField opt_dup_seconds{
+        {20 * 8, 0 * 16},
+        3,
+        {{"Off", 0},
+         {" 3s", 3},
+         {" 5s", 5},
+         {"10s", 10},
+         {"30s", 30},
+         {" 1m", 60}}};
+
     Labels labels{
         {{2 * 8, 0 * 16}, "Baud:", Theme::getInstance()->fg_light->foreground},
+        {{15 * 8, 0 * 16}, "Dups:", Theme::getInstance()->fg_light->foreground},
         {{2 * 8, 14 * 16}, "Filter Mode:", Theme::getInstance()->fg_light->foreground},
         {{2 * 8, 15 * 16}, "Filter Addr:", Theme::getInstance()->fg_light->foreground},
     };
 
+    /* Checkboxes: 24 px apart, starting at row 2. */
     Checkbox check_log{
-        {2 * 8, 2 * 16},
+        {2 * 8, 2 * 16 + 0 * 24},
         10,
         "Enable Log"};
 
     Checkbox check_log_raw{
-        {2 * 8, 4 * 16},
+        {2 * 8, 2 * 16 + 1 * 24},
         12,
         "Log Raw Data"};
 
     Checkbox check_small_font{
-        {2 * 8, 6 * 16},
+        {2 * 8, 2 * 16 + 2 * 24},
         4,
         "Use Small Font"};
 
     Checkbox check_hide_bad{
-        {2 * 8, 8 * 16},
+        {2 * 8, 2 * 16 + 3 * 24},
         22,
         "Hide Bad Data"};
 
     Checkbox check_hide_addr_only{
-        {2 * 8, 10 * 16},
+        {2 * 8, 2 * 16 + 4 * 24},
         22,
         "Hide Addr Only"};
 
     Checkbox check_numeric_detect{
-        {2 * 8, 12 * 16},
+        {2 * 8, 2 * 16 + 5 * 24},
         22,
         "Detect Numeric"};
+
+    Checkbox check_time_seconds{
+        {2 * 8, 2 * 16 + 6 * 24},
+        22,
+        "Time With Seconds"};
 
     OptionsField opt_filter_mode{
         {15 * 8, 14 * 16},
@@ -239,6 +262,8 @@ class POCSAGAppView : public View {
             {"hide_addr_only"sv, &settings_.hide_addr_only},
             {"numeric_detect"sv, &settings_.enable_numeric_detect},
             {"baud_rate"sv, &settings_.baud_rate},
+            {"time_seconds"sv, &settings_.time_seconds},
+            {"dup_seconds"sv, &settings_.dup_seconds},
         }};
 
     void refresh_ui();
@@ -246,6 +271,45 @@ class POCSAGAppView : public View {
     void handle_decoded(Timestamp timestamp, const std::string& prefix);
     void on_packet(const POCSAGPacketMessage* message);
     void on_stats(const POCSAGStatsMessage* stats);
+
+    /* Counters shown under the top bar; reset by "Clear". */
+    uint16_t msg_count_ = 0;
+    uint16_t tone_count_ = 0;
+    uint16_t dup_count_ = 0;
+    uint16_t bad_count_ = 0;
+    void update_counters();
+
+    /* Duplicate filter. Recent pages: address, function, text, time seen. */
+    struct RecentPage {
+        uint32_t address = 0;
+        uint32_t function = 0;
+        systime_t time = 0;
+        bool used = false;
+        std::string text{};
+    };
+    static constexpr size_t recent_size = 8;
+    static constexpr size_t recent_text_max = 120; /* chars compared */
+    std::array<RecentPage, recent_size> recent_{};
+    size_t recent_next_ = 0;
+
+    /* Finds a recent page with this address/function whose text equals
+     * (exact) or starts with (!exact) 'text', seen within the window
+     * before time 'at'. nullptr if none. */
+    RecentPage* find_recent(uint32_t address, uint32_t function, const std::string& text, bool exact, systime_t at);
+    void remember(uint32_t address, uint32_t function, const std::string& text);
+
+    /* The message being received. While it matches a recent page
+     * ('holding_'), its console text is held back in 'held_'. */
+    bool in_message_ = false;
+    bool holding_ = false;
+    systime_t message_time_ = 0;  /* last part received */
+    systime_t message_start_ = 0; /* first part received; the window is checked from here */
+    uint32_t cur_address_ = 0;
+    uint32_t cur_function_ = 0;
+    std::string cur_text_{};
+    std::string held_{};
+    void show(const std::string& text);
+    void finish_message();
 
     uint32_t last_address = 0;
     uint16_t current_bitrate = 0;    /* bitrate of current packet being decoded */
@@ -310,9 +374,17 @@ class POCSAGAppView : public View {
         {22 * 8, 1 * 16, 8 * 8, 20},
         "Config"};
 
-    // 54 == status bar (16) + top controls (2 * 16 + 6).
+    Text text_counters{
+        {0 * 8, 2 * 16 + 6, 22 * 8, 16},
+        ""};
+
+    Button button_clear{
+        {22 * 8, 2 * 16 + 2, 8 * 8, 20},
+        "Clear"};
+
+    // 74 == status bar (16) + top controls (3 * 16 + 10).
     Console console{
-        {0, 2 * 16 + 6, screen_width, screen_height - 54}};
+        {0, 3 * 16 + 10, screen_width, screen_height - 74}};
 
     void on_freqchg(int64_t freq);
 
