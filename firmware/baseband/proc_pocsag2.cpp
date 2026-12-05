@@ -362,26 +362,13 @@ void POCSAGProcessor::execute(const buffer_c8_t& buffer) {
     const auto channel_out = channel_filter.execute(decim_1_out, dst_buffer);
     auto audio = demod.execute(channel_out, audio_buffer);
 
-    // Check if there's any signal in the audio buffer.
+    // The squelch only mutes the speaker. The decoder always runs:
+    // it finds its own start (preamble or sync word) and drops the
+    // rate lock by itself (see max_bits_without_sync). The squelch
+    // closes on single noise spikes, even on good signals, so
+    // gating the decoder with it lost most messages.
     bool has_audio = squelch.execute(audio);
     squelch_history = (squelch_history << 1) | (has_audio ? 1 : 0);
-
-    // Has there been any signal recently?
-    if (squelch_history == 0) {
-        // No recent signal, flush and prepare for next message.
-        if (word_extractor.current() > 0) {
-            flush();
-            reset();
-            send_stats();
-        }
-
-        // Clear the audio stream before sending.
-        for (size_t i = 0; i < audio.count; ++i)
-            audio.p[i] = 0.0;
-
-        audio_output.write(audio);
-        return;
-    }
 
     // Decode the messages from the raw demodulator output.
     // The matched filter does the noise filtering; the hard
@@ -400,6 +387,12 @@ void POCSAGProcessor::execute(const buffer_c8_t& buffer) {
     // Filter out high-frequency noise then normalize, for the speaker only.
     lpf.execute_in_place(audio);
     normalizer.execute_in_place(audio);
+
+    // No signal recently: mute the speaker.
+    if (squelch_history == 0) {
+        for (size_t i = 0; i < audio.count; ++i)
+            audio.p[i] = 0.0f;
+    }
     audio_output.write(audio);
 
     // Update the status.

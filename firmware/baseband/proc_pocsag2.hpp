@@ -278,7 +278,7 @@ class POCSAGProcessor : public BasebandProcessor {
     dsp::decimate::FIRAndDecimateComplex channel_filter{};
     dsp::demodulate::FM demod{};
 
-    /* Squelch to ignore noise. */
+    /* Squelch: mutes the speaker only; the decoder always runs. */
     FMSquelch squelch{};
     uint64_t squelch_history = 0;
 
