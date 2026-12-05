@@ -610,6 +610,33 @@ void POCSAGAppView::on_freqchg(int64_t freq) {
     field_frequency.set_value(freq);
 }
 
+void HistoryConsole::write(const std::string& message) {
+    history_ += message;
+
+    // Too long: drop the oldest lines (cut at a line start, so no
+    // line or color escape is cut in half).
+    if (history_.size() > history_max) {
+        auto cut = history_.find('\n', history_.size() - history_max);
+        history_.erase(0, (cut == std::string::npos) ? history_.size() - history_max : cut);
+    }
+
+    Console::write(message);
+}
+
+void HistoryConsole::clear(bool clear_buffer) {
+    if (clear_buffer)
+        history_.clear();
+    Console::clear(clear_buffer);
+}
+
+void HistoryConsole::paint(Painter&) {
+    // Start from an empty area (as on_show() does), so a repaint for
+    // another reason (e.g. a style change) doesn't draw the text twice.
+    enable_scrolling(true);
+    Console::clear(false);
+    Console::write(history_);
+}
+
 void BaudIndicator::paint(Painter& painter) {
     auto p = screen_pos();
     char top = '-';

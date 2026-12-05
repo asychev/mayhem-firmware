@@ -115,6 +115,24 @@ class FrameIndicator : public Widget {
     bool has_sync_ = false;
 };
 
+/* Console that keeps the recent text and draws it again when the
+ * view is shown again (e.g. after the Config screen). The base
+ * Console only redraws the last text written. */
+class HistoryConsole : public Console {
+   public:
+    using Console::Console;
+
+    void write(const std::string& message);
+    void writeln(const std::string& message) { write(message + "\n"); }
+    void clear(bool clear_buffer);
+    void paint(Painter&) override;
+
+   private:
+    /* About a screen and a half of text. */
+    static constexpr size_t history_max = 1536;
+    std::string history_{};
+};
+
 enum POCSAGFilter : uint8_t {
     FILTER_NONE,
     FILTER_DROP,
@@ -383,7 +401,7 @@ class POCSAGAppView : public View {
         "Clear"};
 
     // 74 == status bar (16) + top controls (3 * 16 + 10).
-    Console console{
+    HistoryConsole console{
         {0, 3 * 16 + 10, screen_width, screen_height - 74}};
 
     void on_freqchg(int64_t freq);
