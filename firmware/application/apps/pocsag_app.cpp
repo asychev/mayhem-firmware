@@ -284,7 +284,9 @@ void POCSAGAppView::finish_message() {
         if (r) {
             // Same text again: drop it. Restart the window from now.
             r->time = chTimeNow();
+            // Count it as a duplicate only, not as a message.
             if (msg_count_ > 0) --msg_count_;
+            if (cur_bad_ && bad_count_ > 0) --bad_count_;
             ++dup_count_;
         } else {
             // Only the start was the same: show it after all.
@@ -316,14 +318,16 @@ void POCSAGAppView::handle_decoded(Timestamp timestamp, const std::string& prefi
         console.write("\n" STR_COLOR_MAGENTA + prefix + " Too many decode errors.");
         last_address = 0;
         if (starts_page) {
+            // Counted, but not shown and not checked for duplicates.
             ++bad_count_;
+            if (pocsag_state.out_type == ADDRESS)
+                ++tone_count_;
+            else
+                ++msg_count_;
             update_counters();
         }
         return;
     }
-
-    if (bad_data && starts_page)
-        ++bad_count_;
 
     // Ignore address? TODO: could filter earlier.
     if (ignore_address(pocsag_state.address)) {
@@ -372,7 +376,6 @@ void POCSAGAppView::handle_decoded(Timestamp timestamp, const std::string& prefi
 
     if (pocsag_state.out_type == ADDRESS) {
         last_address = pocsag_state.address;
-        ++tone_count_;
 
         // Same tone page again within the window?
         bool dup = false;
@@ -382,6 +385,8 @@ void POCSAGAppView::handle_decoded(Timestamp timestamp, const std::string& prefi
             dup = true;
         } else {
             remember(pocsag_state.address, pocsag_state.function, "");
+            ++tone_count_;
+            if (bad_data) ++bad_count_;
         }
         update_counters();
 
@@ -410,6 +415,8 @@ void POCSAGAppView::handle_decoded(Timestamp timestamp, const std::string& prefi
             // Track the message for the duplicate filter. If its start
             // matches a recent page, hold its text back until we know.
             ++msg_count_;
+            cur_bad_ = bad_data;
+            if (cur_bad_) ++bad_count_;
             in_message_ = true;
             message_time_ = message_start_ = chTimeNow();
             cur_address_ = pocsag_state.address;

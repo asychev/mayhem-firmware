@@ -290,7 +290,11 @@ class POCSAGAppView : public View {
     void on_packet(const POCSAGPacketMessage* message);
     void on_stats(const POCSAGStatsMessage* stats);
 
-    /* Counters shown under the top bar; reset by "Clear". */
+    /* Counters shown under the top bar; reset by "Clear".
+     * Msg/Tone: each new page once (also bad ones), not repeats.
+     * Dup: repeats hidden by the duplicate filter.
+     * Bad: pages with >= 3 bit errors; part of Msg/Tone.
+     * (The number at the top left counts batches, not pages.) */
     uint16_t msg_count_ = 0;
     uint16_t tone_count_ = 0;
     uint16_t dup_count_ = 0;
@@ -320,6 +324,7 @@ class POCSAGAppView : public View {
      * ('holding_'), its console text is held back in 'held_'. */
     bool in_message_ = false;
     bool holding_ = false;
+    bool cur_bad_ = false; /* first part had >= 3 bit errors */
     systime_t message_time_ = 0;  /* last part received */
     systime_t message_start_ = 0; /* first part received; the window is checked from here */
     uint32_t cur_address_ = 0;
